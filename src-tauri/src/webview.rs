@@ -1,8 +1,8 @@
 //! Makes a router behave in a webview as it does behind a web server.
 //!
 //! Webviews treat a custom scheme's responses as plain resources. WKWebView, for one, drops
-//! `Set-Cookie`, doesn't follow redirects, and sends no `Sec-Fetch-Site`, so sessions, CSRF
-//! protection, and redirects after a form would all fail without an error.
+//! `Set-Cookie` and doesn't follow redirects, so sessions and redirects after a form would fail
+//! without an error.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -22,8 +22,6 @@ pub const URL: &str = "axum://localhost/";
 #[cfg(any(windows, target_os = "android"))]
 pub const URL: &str = "http://axum.localhost/";
 
-const SEC_FETCH_SITE: &str = "sec-fetch-site";
-
 /// The limit browsers use.
 const MAX_REDIRECTS: usize = 20;
 
@@ -41,13 +39,7 @@ pub fn adapt(router: Router) -> Router {
     })
 }
 
-async fn handle(State(adapter): State<Adapter>, mut request: Request) -> Response {
-    if !request.headers().contains_key(SEC_FETCH_SITE) && is_same_origin(request.headers(), request.uri()) {
-        request
-            .headers_mut()
-            .insert(SEC_FETCH_SITE, HeaderValue::from_static("same-origin"));
-    }
-
+async fn handle(State(adapter): State<Adapter>, request: Request) -> Response {
     let mut method = request.method().clone();
     let mut uri = request.uri().clone();
     let mut headers = request.headers().clone();
@@ -128,14 +120,6 @@ fn is_expired(cookie: &Cookie<'_>) -> bool {
             .expires_datetime()
             .is_some_and(|expires| expires <= OffsetDateTime::now_utc()),
     }
-}
-
-/// Whether the page that sent the request belongs to the application. A page can't forge its `Referer`.
-fn is_same_origin(headers: &HeaderMap, uri: &Uri) -> bool {
-    headers
-        .get(header::REFERER)
-        .and_then(|referer| referer.to_str().ok()?.parse::<Uri>().ok())
-        .is_some_and(|referer| referer.scheme() == uri.scheme() && referer.authority() == uri.authority())
 }
 
 /// Whether the webview is loading a page, rather than a script making a request.
@@ -220,12 +204,10 @@ mod tests {
     }
 
     async fn echo(method: Method, headers: HeaderMap) -> String {
-        let value = |name| {
-            headers
-                .get(name)
-                .map_or("none", |value: &HeaderValue| value.to_str().unwrap())
-        };
-        format!("{method} cookie={} site={}", value("cookie"), value(SEC_FETCH_SITE))
+        let cookie = headers
+            .get(header::COOKIE)
+            .map_or("none", |value| value.to_str().unwrap());
+        format!("{method} cookie={cookie}")
     }
 
     async fn send(router: &Router, method: Method, path: &str, headers: &[(&str, &str)]) -> (StatusCode, String) {
@@ -251,26 +233,10 @@ mod tests {
         let router = router();
 
         send(&router, Method::GET, "/login", &[]).await;
-        assert_eq!(
-            send(&router, Method::GET, "/", &[]).await.1,
-            "GET cookie=session=abc site=none"
-        );
+        assert_eq!(send(&router, Method::GET, "/", &[]).await.1, "GET cookie=session=abc");
 
         send(&router, Method::GET, "/logout", &[]).await;
-        assert_eq!(
-            send(&router, Method::GET, "/", &[]).await.1,
-            "GET cookie=none site=none"
-        );
-    }
-
-    #[tokio::test]
-    async fn only_the_applications_own_pages_count_as_same_origin() {
-        let router = router();
-
-        for (referer, site) in [(URL, "same-origin"), ("https://example.com/", "none")] {
-            let (_, body) = send(&router, Method::POST, "/", &[("referer", referer)]).await;
-            assert_eq!(body, format!("POST cookie=none site={site}"));
-        }
+        assert_eq!(send(&router, Method::GET, "/", &[]).await.1, "GET cookie=none");
     }
 
     #[tokio::test]
@@ -279,7 +245,7 @@ mod tests {
         let (status, body) = send(&router(), Method::POST, "/save", &headers).await;
 
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, "GET cookie=flash=saved site=none");
+        assert_eq!(body, "GET cookie=flash=saved");
     }
 
     #[tokio::test]

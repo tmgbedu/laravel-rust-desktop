@@ -8,6 +8,7 @@ use laravel::config::Env;
 use laravel::config::filesystems::DiskConfig;
 use laravel::crypt::{Cipher, Encrypter};
 use laravel::foundation::{ApplicationBuilder, LogGuard};
+use laravel::http::middleware::PreventRequestForgery;
 use laravel::testing::MakesConsoleRequests as _;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 
@@ -27,13 +28,13 @@ pub struct Backend {
 pub fn development() -> Result<ApplicationBuilder> {
     std::env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))?;
 
-    Ok(app::configure().with_env("APP_URL", webview::URL))
+    Ok(configure().with_env("APP_URL", webview::URL))
 }
 
 /// Read assets from the bundle's `resources`, and keep everything the application writes in `data`.
 pub fn production(resources: &Path, data: &Path) -> Result<ApplicationBuilder> {
     let storage = data.join("storage");
-    fs::create_dir_all(&storage)?;
+    fs::create_dir_all(storage.join("logs"))?;
 
     let database = data.join("database.sqlite");
     let database = utf8_percent_encode(path_str(&database)?, SQLITE_PATH).to_string();
@@ -54,7 +55,7 @@ pub fn production(resources: &Path, data: &Path) -> Result<ApplicationBuilder> {
         ("LOG_CHANNEL", "daily"),
     ]);
 
-    Ok(app::configure().replace_env(env).with_config(move |config, _| {
+    Ok(configure().replace_env(env).with_config(move |config, _| {
         config.logging.path = storage.join("logs");
         for (name, disk) in &mut config.filesystems.disks {
             if let DiskConfig::Local(disk) = disk {
@@ -62,6 +63,14 @@ pub fn production(resources: &Path, data: &Path) -> Result<ApplicationBuilder> {
             }
         }
     }))
+}
+
+/// The application without CSRF protection, which WKWebView's requests can't pass: they don't reliably
+/// carry the headers and cookies that it checks. The application keeps it when it runs in a browser.
+fn configure() -> ApplicationBuilder {
+    app::configure().with_middleware(|middleware, _| {
+        middleware.remove::<PreventRequestForgery>();
+    })
 }
 
 /// Boot the application and bring its database up to date.
@@ -115,19 +124,30 @@ mod tests {
     use super::*;
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_packaged_application_serves_laravel_routes_from_a_new_data_directory() {
+    async fn a_packaged_application_serves_laravel_and_saves_to_a_new_data_directory() {
         let directory = tempfile::tempdir().unwrap();
         let data = directory.path().join("Application Support 100%");
         let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
 
         let backend = start(production(&resources, &data).unwrap()).await.unwrap();
+        let router = webview::adapt(backend.router);
+
         let request = Request::get(format!("{}api/version", webview::URL)).body(Body::empty());
-        let response = webview::adapt(backend.router).oneshot(request.unwrap()).await.unwrap();
+        let response = router.clone().oneshot(request.unwrap()).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert!(String::from_utf8_lossy(&body).contains(laravel::VERSION));
         assert!(data.join("database.sqlite").exists());
+
+        let request = Request::post(format!("{}todos", webview::URL))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"title":"Buy milk"}"#));
+        let response = router.oneshot(request.unwrap()).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK, "a form needs no CSRF token");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("Buy milk"));
     }
 
     #[test]
