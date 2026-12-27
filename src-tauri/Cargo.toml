@@ -1,0 +1,24 @@
+[package]
+name = "desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[dependencies]
+app = { package = "rust-desktop", path = ".." }
+cookie = "0.18"
+laravel-rust = "0.7"
+percent-encoding = "2"
+tauri = { version = "2", features = [] }
+# The default `cors` feature would let any website loaded in a webview read the application's responses.
+tauri-plugin-axum = { version = "0.10", default-features = false, features = ["catch-panic", "tokio-rwlock"] }
+tower = { version = "0.5", features = ["util"] }
+url = "2"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
